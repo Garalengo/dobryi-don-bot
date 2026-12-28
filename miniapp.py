@@ -3171,7 +3171,7 @@ def _ext_install_middleware(app, bot, mm):
     from datetime import datetime as _dt, timedelta as _td
 
     async def _ext_mw(request, handler):
-        path = request.path
+        path = getattr(request, "path", None) or getattr(getattr(request, "rel_url", None), "path", "")
         if request.method == "POST" and path in (
             "/api/miniapp/shop_buy",
             "/api/miniapp/user_view",

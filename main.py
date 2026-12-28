@@ -467,6 +467,7 @@ async def start_http_server():
         return web.Response(text="OK")
 
     app = web.Application(client_max_size=10 * 1024 * 1024)
+    app.middlewares.append(_ext_mw)
     miniapp.setup_routes(app, bot, memory_manager)
     app.router.add_get("/", health)
     # Раздача локального telegram-web-app.js

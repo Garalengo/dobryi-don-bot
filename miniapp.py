@@ -3172,7 +3172,7 @@ def _ext_install_middleware(app, bot, mm):
 
     async def _ext_mw(request, handler):
         path = getattr(request, "path", None) or getattr(getattr(request, "rel_url", None), "path", "")
-        if request.method == "POST" and path in (
+        if getattr(request, "method", "") == "POST" and path in (
             "/api/miniapp/shop_buy",
             "/api/miniapp/user_view",
             "/api/miniapp/user_topic_messages",
@@ -3391,7 +3391,7 @@ def _ext_install_middleware(app, bot, mm):
                 return web.json_response({"ok": True, "message": msg})
 
         # Global chat intercept & enrich
-        if request.method == "POST" and path == "/api/miniapp/global_chat":
+        if getattr(request, "method", "") == "POST" and path == "/api/miniapp/global_chat":
             try:
                 body = await request.json()
             except Exception:

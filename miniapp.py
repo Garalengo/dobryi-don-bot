@@ -3170,6 +3170,7 @@ def _ext_install_middleware(app, bot, mm):
     import json as _json
     from datetime import datetime as _dt, timedelta as _td
 
+    @web.middleware
     async def _ext_mw(request, handler):
         path = getattr(request, "path", None) or getattr(getattr(request, "rel_url", None), "path", "")
         if getattr(request, "method", "") == "POST" and path in (

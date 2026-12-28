@@ -111,12 +111,12 @@ def validate_init_data(init_data: str, bot_token: str):
 
 
 def _extract_init_data(request, body=None):
-    hdr = getattr(request, "headers", {}).get("X-Telegram-Init-Data") or getattr(request, "headers", {}).get("X-Init-Data")
+    hdr = request.headers.get("X-Telegram-Init-Data") or request.headers.get("X-Init-Data")
     if hdr:
         return hdr
     if body and isinstance(body, dict) and body.get("init_data"):
         return str(body.get("init_data"))
-    return getattr(request, "query", {}).get("init_data", "")
+    return request.query.get("init_data", "")
 
 def _get_auth_user(request, body, bot):
     token = _get_bot_token(bot)
@@ -1735,7 +1735,7 @@ def setup_routes(app, bot, mm):
 
     @web.middleware
     async def cors_middleware(request, handler):
-        if getattr(request, "method", "") == "OPTIONS":
+        if request.method == "OPTIONS":
             return web.Response(status=204, headers={
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Headers": "Content-Type, X-Telegram-Init-Data",
@@ -3171,8 +3171,8 @@ def _ext_install_middleware(app, bot, mm):
     from datetime import datetime as _dt, timedelta as _td
 
     async def _ext_mw(request, handler):
-        path = getattr(request, "path", None) or getattr(getattr(request, "rel_url", None), "path", "")
-        if getattr(request, "method", "") == "POST" and path in (
+        path = request.path
+        if request.method == "POST" and path in (
             "/api/miniapp/shop_buy",
             "/api/miniapp/user_view",
             "/api/miniapp/user_topic_messages",
@@ -3391,7 +3391,7 @@ def _ext_install_middleware(app, bot, mm):
                 return web.json_response({"ok": True, "message": msg})
 
         # Global chat intercept & enrich
-        if getattr(request, "method", "") == "POST" and path == "/api/miniapp/global_chat":
+        if request.method == "POST" and path == "/api/miniapp/global_chat":
             try:
                 body = await request.json()
             except Exception:
@@ -3444,8 +3444,10 @@ def _ext_install_middleware(app, bot, mm):
         return await handler(request)
 
     try:
+        app.middlewares.append(_ext_mw)
     except Exception:
         try:
+            app._middlewares.append(_ext_mw)
         except Exception:
             pass
 

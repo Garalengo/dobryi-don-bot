@@ -1,6 +1,9 @@
-.env
-memory.json
-bot.log
 __pycache__/
-*.pyc
-neurogate/
+*.py[cod]
+.env
+*.log
+venv/
+.venv/
+*.db
+*.sqlite*
+sessions/

@@ -3444,10 +3444,8 @@ def _ext_install_middleware(app, bot, mm):
         return await handler(request)
 
     try:
-        app.middlewares.append(_ext_mw)
     except Exception:
         try:
-            app._middlewares.append(_ext_mw)
         except Exception:
             pass
 

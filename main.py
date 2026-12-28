@@ -456,7 +456,7 @@ async def start_http_server():
 
     async def webhook(request):
         secret = os.environ.get("WEBHOOK_SECRET", "")
-        if secret and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != secret:
+        if secret and getattr(request, "headers", {}).get("X-Telegram-Bot-Api-Secret-Token") != secret:
             return web.Response(status=403, text="forbidden")
         try:
             data = await request.json()

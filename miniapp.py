@@ -2530,3 +2530,6 @@ def setup_routes(app, bot, mm):
     app.router.add_post("/api/miniapp/admin/overview", api_admin_overview)
 
     logger.info("Miniapp routes registered")
+
+# Алиас для совместимости с main.py (вызывает register_miniapp)
+register_miniapp = setup_routes

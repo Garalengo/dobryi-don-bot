@@ -1745,12 +1745,55 @@ startMiniApp();
 
 
 def setup_routes(app, bot, mm):
+    """Register all miniapp routes on aiohttp app."""
     from aiohttp import web
+
+    def _ok(data: Optional[dict] = None, **extra) -> web.Response:
+        payload = {"ok": True}
+        if data:
+            payload.update(data)
+        payload.update(extra)
+        return web.json_response(payload, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+    def _err(msg: str, code: int = 400) -> web.Response:
+        return web.json_response(
+            {"ok": False, "error": msg},
+            status=code,
+            dumps=lambda x: json.dumps(x, ensure_ascii=False),
+        )
+
+    def _update_user(uid: int, **updates) -> bool:
+        try:
+            u = mm.get_user_data(uid) or {}
+            u.update(updates)
+            for name in ("set_user_data", "save_user_data", "update_user_data", "patch_user_data"):
+                fn = getattr(mm, name, None)
+                if callable(fn):
+                    try:
+                        fn(uid, u)
+                        return True
+                    except Exception:
+                        continue
+            return False
+        except Exception:
+            return False
+
+    def _can_edit(uid: int) -> bool:
+        return _is_moderator(mm, uid)
+
+    async def _auth(request):
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        user = _get_auth_user(request, body, bot)
+        if not user or not user.get("id"):
+            return None
+        return user, body
 
     @web.middleware
     async def cors_middleware(request, handler):
-        method = getattr(request, "method", "")
-        if method == "OPTIONS":
+        if request.method == "OPTIONS":
             return web.Response(status=204, headers={
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Headers": "Content-Type, X-Telegram-Init-Data",
@@ -1765,56 +1808,27 @@ def setup_routes(app, bot, mm):
     if cors_middleware not in app.middlewares:
         app.middlewares.append(cors_middleware)
 
-    def _err(msg, code=400):
-        return web.json_response({"ok": False, "error": msg}, status=code, dumps=lambda x: json.dumps(x, ensure_ascii=False))
-
-    async def _read_body(request):
-        if getattr(request, "can_read_body", False):
-            try:
-                return await request.json()
-            except Exception:
-                return {}
-        return {}
-
     async def page_app(request):
         return web.Response(text=HTML_PAGE, content_type="text/html", charset="utf-8")
 
-    async def api_telegram_web_app_js(request):
-        return web.HTTPFound("https://telegram.org/js/telegram-web-app.js")
+    async def page_tg_js(request):
+        raise web.HTTPFound("https://telegram.org/js/telegram-web-app.js")
 
     async def api_heartbeat(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("Требуется авторизация Telegram", 401)
+        user, body = r
         uid = int(user["id"])
         _touch_online(mm, uid)
         online_list = _online_users_info(mm)
-        return web.json_response({
-            "ok": True,
-            "online": len(online_list),
-            "online_users": online_list,
-        }, dumps=lambda x: json.dumps(x, ensure_ascii=False))
-
-    async def api_online_users(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация Telegram", 401)
-        uid = int(user["id"])
-        _touch_online(mm, uid)
-        online_list = _online_users_info(mm)
-        return web.json_response({
-            "ok": True,
-            "online": len(online_list),
-            "online_users": online_list,
-        }, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+        return _ok(online=len(online_list), online_users=online_list)
 
     async def api_profile(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("Требуется авторизация Telegram", 401)
+        user, _ = r
         uid = int(user["id"])
         _touch_online(mm, uid)
         prof = _build_profile(mm, uid, user)
@@ -1824,570 +1838,695 @@ def setup_routes(app, bot, mm):
             econ = mm.get_economy() or {}
         except Exception:
             econ = {}
-        return web.json_response({
-            "ok": True,
-            "profile": prof,
-            "online": len(onl),
-            "online_users": onl,
-            "economy": econ,
-        }, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+        return _ok(profile=prof, online=len(onl), online_users=onl, economy=econ)
 
     async def api_history(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("unauthorized", 401)
+        user, _ = r
         uid = int(user["id"])
-        topics = _list_user_topics(mm, uid)
+        _touch_online(mm, uid)
+        try:
+            topics = mm.get_topics(uid) or []
+        except Exception:
+            topics = []
         active_tid = None
         for t in topics:
-            if t.get("active"):
+            if isinstance(t, dict) and t.get("active"):
                 active_tid = t.get("id")
                 break
         if not active_tid and topics:
             active_tid = topics[0].get("id")
             try:
-                if hasattr(mm, "set_active_topic"):
-                    mm.set_active_topic(uid, active_tid)
+                mm.set_active_topic(uid, active_tid)
                 for t in topics:
-                    t["active"] = (t.get("id") == active_tid)
+                    if isinstance(t, dict):
+                        t["active"] = (t.get("id") == active_tid)
             except Exception:
                 pass
         msgs = _normalize_topic_messages(mm, uid, active_tid)
-        return web.json_response({
-            "ok": True,
-            "active_topic": active_tid,
-            "topics": topics,
-            "messages": msgs,
-        }, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+        return _ok(active_topic=active_tid, topics=topics, messages=msgs)
 
     async def api_topics(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("unauthorized", 401)
-        uid = int(body.get("uid") or user["id"])
-        topics = _list_user_topics(mm, uid)
-        return web.json_response({"ok": True, "topics": topics}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+        user, _ = r
+        uid = int(user["id"])
+        try:
+            topics = mm.get_topics(uid) or []
+        except Exception:
+            topics = []
+        out = []
+        for t in topics:
+            if not isinstance(t, dict):
+                continue
+            cnt = t.get("count")
+            if cnt is None:
+                cnt = len(t.get("messages", [])) if isinstance(t.get("messages"), list) else 0
+            out.append({
+                "id": str(t.get("id", "")),
+                "title": t.get("title") or "Тема",
+                "count": int(cnt or 0),
+                "active": bool(t.get("active")),
+            })
+        return _ok(topics=out)
 
     async def api_topic_switch(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("unauthorized", 401)
+        user, body = r
         uid = int(user["id"])
-        tid = body.get("tid")
-        if tid and hasattr(mm, "set_active_topic"):
-            try:
-                mm.set_active_topic(uid, tid)
-            except Exception:
-                pass
-        return web.json_response({"ok": True})
+        tid = str(body.get("tid", "") or "")
+        if not tid:
+            return _err("Не указана тема")
+        try:
+            mm.set_active_topic(uid, tid)
+        except Exception as e:
+            return _err(str(e), 500)
+        return _ok(switched=tid)
 
     async def api_topic_new(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("unauthorized", 401)
+        user, _ = r
         uid = int(user["id"])
-        if hasattr(mm, "create_topic"):
-            try:
-                mm.create_topic(uid, "Новая тема")
-            except Exception:
-                pass
-        return web.json_response({"ok": True})
+        try:
+            if hasattr(mm, "create_topic"):
+                tid = mm.create_topic(uid)
+            elif hasattr(mm, "new_topic"):
+                tid = mm.new_topic(uid)
+            else:
+                return _err("Метод создания темы не настроен", 500)
+        except Exception as e:
+            return _err(str(e), 500)
+        return _ok(tid=str(tid) if tid else "")
 
     async def api_topic_del(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("unauthorized", 401)
+        user, body = r
         uid = int(user["id"])
-        tid = body.get("tid")
-        if tid and hasattr(mm, "delete_topic"):
-            try:
+        tid = str(body.get("tid", "") or "")
+        if not tid:
+            return _err("Не указана тема")
+        try:
+            if hasattr(mm, "delete_topic"):
                 mm.delete_topic(uid, tid)
+            elif hasattr(mm, "del_topic"):
+                mm.del_topic(uid, tid)
+            else:
+                return _err("Метод удаления темы не настроен", 500)
+        except Exception as e:
+            return _err(str(e), 500)
+        return _ok()
+
+    async def api_chat_stream(request):
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, body = r
+        uid = int(user["id"])
+        _touch_online(mm, uid)
+
+        msg = str(body.get("message", "") or "").strip()
+        img_b64 = str(body.get("image_b64", "") or "")
+        img_mime = str(body.get("image_mime", "image/jpeg") or "image/jpeg")
+
+        if not msg and not img_b64:
+            return _err("Пустое сообщение")
+        if not _can_spend(mm, uid, 1):
+            return _err("Лимит запросов исчерпан. VIP даёт безлимит.", 429)
+
+        resp = web.StreamResponse(status=200, headers={
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        })
+        await resp.prepare(request)
+
+        async def send_ev(ev: dict):
+            try:
+                await resp.write(("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode())
             except Exception:
                 pass
-        return web.json_response({"ok": True})
+
+        async def _run_reply():
+            for name in ("generate_response_stream", "chat_stream", "generate_response"):
+                fn = getattr(bot, name, None)
+                if not callable(fn):
+                    continue
+                try:
+                    result = fn(uid, msg, img_b64, img_mime, mm)
+                except TypeError:
+                    try:
+                        result = fn(uid, msg, img_b64, img_mime)
+                    except TypeError:
+                        try:
+                            result = fn(uid, msg)
+                        except Exception as e:
+                            yield {"type": "error", "error": str(e)}
+                            return
+                except Exception as e:
+                    yield {"type": "error", "error": str(e)}
+                    return
+
+                if hasattr(result, "__aiter__"):
+                    async for ev in result:
+                        yield ev
+                    return
+                if hasattr(result, "__await__"):
+                    res = await result
+                    if isinstance(res, dict):
+                        if res.get("text"):
+                            yield {"type": "chunk", "text": res["text"]}
+                        if res.get("image_b64"):
+                            yield {"type": "image", "image_b64": res["image_b64"]}
+                        yield {"type": "done", "meta": res.get("meta", "")}
+                        return
+                    if isinstance(res, str):
+                        yield {"type": "chunk", "text": res}
+                        yield {"type": "done", "meta": ""}
+                        return
+                yield {"type": "error", "error": "Неподдерживаемый ответ от чат-обработчика"}
+                return
+            yield {"type": "error", "error": "Чат-обработчик не настроен"}
+
+        try:
+            async for ev in _run_reply():
+                await send_ev(ev)
+        except Exception as e:
+            logger.exception("chat_stream error")
+            await send_ev({"type": "error", "error": str(e)})
+
+        try:
+            await resp.write_eof()
+        except Exception:
+            pass
+        return resp
 
     async def api_global_chat(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("Требуется авторизация Telegram", 401)
+        user, body = r
         uid = int(user["id"])
         _touch_online(mm, uid)
         action = str(body.get("action", "list"))
-        try:
-            msgs = mm.get_setting("global_chat_messages", []) or []
+
+        if action == "list":
+            msgs = mm.get_setting(GLOBAL_CHAT_KEY, []) or []
             if not isinstance(msgs, list):
                 msgs = []
-        except Exception:
-            msgs = []
+            msgs = msgs[-100:]
+            return _ok(messages=[_enrich_global_msg(mm, m) for m in msgs if isinstance(m, dict)])
 
         if action == "send":
-            text = str(body.get("text", "")).strip()
+            text = str(body.get("text", "") or "").strip()
             if not text:
                 return _err("Пустое сообщение")
-            if len(text) > 600:
-                text = text[:600]
-            prof = _build_profile(mm, uid, user)
-            if prof.get("banned"):
-                return _err("Вы забанены")
-            if prof.get("muted"):
-                return _err("Вы в муте")
-            rec = {
-                "id": str(int(time.time() * 1000)),
-                "uid": uid,
-                "name": prof["name"],
-                "username": prof["username"],
-                "text": text,
-                "ts": time.time(),
-            }
-            msgs.append(rec)
-            if len(msgs) > 200:
+            try:
+                if mm.is_banned(uid):
+                    return _err("Ты забанен в глобальном чате", 403)
+            except Exception:
+                pass
+            try:
+                if mm.is_muted(uid):
+                    return _err("Ты в муте. Подожди немного.", 403)
+            except Exception:
+                pass
+            try:
+                msgs = mm.get_setting(GLOBAL_CHAT_KEY, []) or []
+                if not isinstance(msgs, list):
+                    msgs = []
+                msgs.append({
+                    "uid": uid,
+                    "text": text[:1000],
+                    "ts": int(time.time()),
+                })
                 msgs = msgs[-200:]
-            try:
-                mm.set_setting("global_chat_messages", msgs)
-            except Exception:
-                pass
-            return web.json_response({"ok": True, "message": "Отправлено"}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+                mm.set_setting(GLOBAL_CHAT_KEY, msgs)
+            except Exception as e:
+                logger.exception("global_chat send")
+                return _err(str(e), 500)
+            return _ok()
 
-        out = [_enrich_global_msg(mm, m) for m in msgs if isinstance(m, dict)]
-        return web.json_response({
-            "ok": True,
-            "messages": out,
-            "online": len(_online_users_info(mm)),
-        }, dumps=lambda x: json.dumps(x, ensure_ascii=False))
-
-    async def api_shop_buy(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
-        uid = int(user["id"])
-        item = str(body.get("item", ""))
-        try:
-            if item == "vip":
-                days = int(body.get("days", 7) or 7)
-                _set_premium(mm, uid, days)
-                msg = f"VIP на {days} дн. активирован!"
-            elif item == "requests":
-                amount = int(body.get("amount", 50) or 50)
-                _add_extra_requests(mm, uid, amount)
-                msg = f"+{amount} запросов начислено!"
-            else:
-                return _err("Неизвестный товар")
-            try:
-                if hasattr(mm, "admin_log"):
-                    mm.admin_log(f"Shop buy: {item} {body} (by {uid})")
-            except Exception:
-                pass
-            return web.json_response({"ok": True, "message": msg}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
-        except Exception as e:
-            return _err(str(e), 500)
-
-    async def api_mod_action(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
-        uid = int(user["id"])
-        if not (uid == ADMIN_ID or _is_moderator(mm, uid)):
-            return _err("Недостаточно прав", 403)
-        target = int(body.get("uid", 0) or 0)
-        action = str(body.get("action", ""))
-        value = body.get("value", 0)
-        if not target:
-            return _err("Не выбран пользователь")
-        try:
-            d = _safe_user_dict(mm, target)
-            msg = "Готово"
-            if action == "ban":
-                if hasattr(mm, "ban_user"):
-                    mm.ban_user(target, "модерация")
-                else:
-                    d["banned"] = True
-                    _save_user_dict(mm, target, d)
-                msg = "Забанен"
-            elif action == "unban":
-                if hasattr(mm, "unban_user"):
-                    mm.unban_user(target)
-                else:
-                    d["banned"] = False
-                    _save_user_dict(mm, target, d)
-                msg = "Разбанен"
-            elif action == "mute":
-                mins = int(value or 60)
-                if hasattr(mm, "mute_user"):
-                    mm.mute_user(target, mins)
-                else:
-                    d["muted_until"] = time.time() + mins * 60
-                    _save_user_dict(mm, target, d)
-                msg = f"Мут на {mins} мин"
-            elif action == "unmute":
-                if hasattr(mm, "unmute_user"):
-                    mm.unmute_user(target)
-                else:
-                    d["muted_until"] = None
-                    _save_user_dict(mm, target, d)
-                msg = "Мут снят"
-            elif action == "warn":
-                d["warns"] = int(d.get("warns", 0) or 0) + int(value or 1)
-                _save_user_dict(mm, target, d)
-                msg = "Варн выдан"
-            elif action == "clear_warns":
-                d["warns"] = 0
-                _save_user_dict(mm, target, d)
-                msg = "Варны сняты"
-            elif action == "vip":
-                days = int(value or 7)
-                _set_premium(mm, target, days)
-                msg = f"VIP на {days} дн." if days > 0 else "VIP снят"
-            elif action == "requests":
-                amt = int(value or 100)
-                _add_extra_requests(mm, target, amt)
-                msg = f"+{amt} запросов"
-            elif action == "xp_add":
-                amt = int(value or 100)
-                _add_xp(mm, target, amt)
-                msg = f"+{amt} XP"
-            elif action == "reset_limit":
-                if hasattr(mm, "reset_limits"):
-                    mm.reset_limits(target)
-                else:
-                    d["daily_requests"] = 0
-                    _save_user_dict(mm, target, d)
-                msg = "Лимит сброшен"
-            elif action == "del_msg":
-                msgs = mm.get_setting("global_chat_messages", []) or []
-                mid = str(body.get("msg_id", "") or "")
-                msgs = [m for m in msgs if str(m.get("id", "")) != mid]
-                mm.set_setting("global_chat_messages", msgs)
-                msg = "Удалено"
-            elif action == "wipe":
-                msgs = mm.get_setting("global_chat_messages", []) or []
-                msgs = [m for m in msgs if int(m.get("uid", 0) or 0) != target]
-                mm.set_setting("global_chat_messages", msgs)
-                msg = "Сообщения удалены"
-            else:
-                return _err("Неизвестное действие")
-            return web.json_response({"ok": True, "message": msg}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
-        except Exception as e:
-            return _err(str(e), 500)
-
-    async def api_user_view(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
-        uid = int(user["id"])
-        target = int(body.get("uid", 0) or 0)
-        if not target:
-            return _err("Не указан uid")
-        u_obj = _safe_user_dict(mm, target)
-        prof = _build_profile(mm, target, {"first_name": u_obj.get("name", ""), "username": u_obj.get("username", "")})
-        topics = _list_user_topics(mm, target)
-        can_edit = bool(uid == ADMIN_ID or _is_moderator(mm, uid))
-        return web.json_response({
-            "ok": True,
-            "profile": prof,
-            "topics": topics,
-            "can_edit": can_edit,
-        }, dumps=lambda x: json.dumps(x, ensure_ascii=False))
-
-    async def api_user_topic_messages(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
-        target = int(body.get("uid", 0) or 0)
-        tid = body.get("tid")
-        msgs = _normalize_topic_messages(mm, target, tid)
-        return web.json_response({"ok": True, "messages": msgs}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
-
-    async def api_admin_overview(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not _is_admin(user):
-            return _err("Только создатель", 403)
-        users = _collect_all_users(mm)
-        online = _online_users_info(mm)
-        return web.json_response({
-            "ok": True,
-            "total_users": len(users),
-            "online": len(online),
-            "users": users,
-            "online_users": online,
-        }, dumps=lambda x: json.dumps(x, ensure_ascii=False))
-
-    async def api_chat_stream(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
-        uid = int(user["id"])
-        _touch_online(mm, uid)
-        message = str(body.get("message", "") or "")
-        image_b64 = body.get("image_b64") or ""
-        file_b64 = body.get("file_b64") or ""
-        file_name = str(body.get("file_name") or "")
-        reply_text = ""
-        try:
-            if hasattr(mm, "generate_ai_reply"):
-                reply_text = str(mm.generate_ai_reply(uid, message, image_b64=image_b64, file_b64=file_b64, file_name=file_name))
-            elif hasattr(mm, "ask_ai"):
-                reply_text = str(mm.ask_ai(uid, message))
-            elif hasattr(mm, "process_message"):
-                reply_text = str(mm.process_message(uid, message))
-        except Exception as e:
-            reply_text = f"Ошибка генерации: {e}"
-        if not reply_text:
-            if file_name and not message:
-                reply_text = f"Файл «{file_name}» получен и обработан."
-            else:
-                reply_text = f"Сообщение получено: {message}" if message else "Готово."
-        resp = web.StreamResponse(status=200, headers={
-            "Content-Type": "text/event-stream; charset=utf-8",
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        })
-        await resp.prepare(request)
-        chunk_size = 28
-        for i in range(0, len(reply_text), chunk_size):
-            part = reply_text[i:i + chunk_size]
-            payload = json.dumps({"type": "chunk", "text": part}, ensure_ascii=False)
-            await resp.write(f"data: {payload}\n\n".encode("utf-8"))
-            await asyncio.sleep(0.015)
-        done_payload = json.dumps({"type": "done", "meta": "Добрый Дон"}, ensure_ascii=False)
-        await resp.write(f"data: {done_payload}\n\n".encode("utf-8"))
-        await resp.write_eof()
-        return resp
+        return _err("Неизвестное действие")
 
     async def api_generate_image(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, body = r
         uid = int(user["id"])
+        _touch_online(mm, uid)
         prompt = str(body.get("prompt", "") or "").strip()
         if not prompt:
             return _err("Пустой промпт")
-        _touch_online(mm, uid)
+        if not _can_spend(mm, uid, 1):
+            return _err("Лимит запросов исчерпан. VIP даёт безлимит.", 429)
+        t0 = time.time()
         try:
-            t0 = time.time()
-            if hasattr(mm, "generate_image"):
-                res = mm.generate_image(uid, prompt)
-                if isinstance(res, dict) and res.get("image_b64"):
-                    res.setdefault("provider", "AI")
-                    res.setdefault("elapsed", time.time() - t0)
-                    return web.json_response({"ok": True, **res}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+            img = None
+            provider = "bot"
+            for name in ("generate_image", "generate_picture", "draw_image", "imagine"):
+                fn = getattr(bot, name, None)
+                if not callable(fn):
+                    continue
+                res = fn(prompt)
+                if hasattr(res, "__await__"):
+                    res = await res
+                if isinstance(res, dict):
+                    img = res.get("image_b64") or res.get("b64") or res.get("image")
+                    provider = res.get("provider", name)
+                elif isinstance(res, (bytes, bytearray)):
+                    img = base64.b64encode(res).decode()
+                    provider = name
+                elif isinstance(res, str):
+                    img = res
+                    provider = name
+                if img:
+                    break
+            if not img:
+                return _err("Генерация изображений не настроена", 500)
+            return _ok(image_b64=img, provider=provider, elapsed=round(time.time() - t0, 2))
         except Exception as e:
+            logger.exception("generate_image")
             return _err(str(e), 500)
-        return _err("Генератор изображений недоступен", 503)
 
     async def api_edit_photo(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, body = r
         uid = int(user["id"])
-        image_b64 = body.get("image_b64") or ""
-        instruction = str(body.get("instruction", "") or "").strip()
-        if not image_b64 or not instruction:
-            return _err("Нужны фото и инструкция")
         _touch_online(mm, uid)
+        img = str(body.get("image_b64", "") or "")
+        instruction = str(body.get("instruction", "") or "").strip()
+        if not img:
+            return _err("Нет изображения")
+        if not instruction:
+            return _err("Нет инструкции")
+        if not _can_spend(mm, uid, 1):
+            return _err("Лимит запросов исчерпан. VIP даёт безлимит.", 429)
+        t0 = time.time()
         try:
-            t0 = time.time()
-            if hasattr(mm, "edit_photo"):
-                res = mm.edit_photo(uid, image_b64, instruction)
-                if isinstance(res, dict) and res.get("image_b64"):
-                    res.setdefault("provider", "AI")
-                    res.setdefault("elapsed", time.time() - t0)
-                    return web.json_response({"ok": True, **res}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+            out = None
+            provider = "bot"
+            for name in ("edit_photo", "edit_image", "modify_image", "img2img"):
+                fn = getattr(bot, name, None)
+                if not callable(fn):
+                    continue
+                res = fn(img, instruction)
+                if hasattr(res, "__await__"):
+                    res = await res
+                if isinstance(res, dict):
+                    out = res.get("image_b64") or res.get("b64") or res.get("image")
+                    provider = res.get("provider", name)
+                elif isinstance(res, (bytes, bytearray)):
+                    out = base64.b64encode(res).decode()
+                    provider = name
+                elif isinstance(res, str):
+                    out = res
+                    provider = name
+                if out:
+                    break
+            if not out:
+                return _err("Редактирование фото не настроено", 500)
+            return _ok(image_b64=out, provider=provider, elapsed=round(time.time() - t0, 2))
         except Exception as e:
+            logger.exception("edit_photo")
             return _err(str(e), 500)
-        return web.json_response({
-            "ok": True,
-            "provider": "fallback",
-            "elapsed": 0.1,
-            "image_b64": image_b64,
-        }, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
     async def api_my_images(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, _ = r
         uid = int(user["id"])
-        items = []
-        try:
-            if hasattr(mm, "get_user_images"):
-                items = mm.get_user_images(uid) or []
-            else:
-                d = _safe_user_dict(mm, uid)
-                items = d.get("images") or []
-        except Exception:
-            items = []
-        return web.json_response({"ok": True, "images": items}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+        imgs = []
+        for name in ("get_user_images", "list_images", "my_images", "get_images"):
+            fn = getattr(mm, name, None)
+            if callable(fn):
+                try:
+                    res = fn(uid) or []
+                    if hasattr(res, "__await__"):
+                        res = await res
+                    imgs = res
+                    break
+                except Exception:
+                    continue
+        if not imgs:
+            try:
+                u = mm.get_user_data(uid) or {}
+                imgs = u.get("images") or []
+            except Exception:
+                imgs = []
+        return _ok(images=[str(x) for x in imgs][:20])
 
     async def api_spin(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
+        import random
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, _ = r
         uid = int(user["id"])
-        today = time.strftime("%Y-%m-%d")
-        d = _safe_user_dict(mm, uid)
-        if d.get("last_spin") == today:
-            return web.json_response({"ok": True, "bonus": -1}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
-        bonus = 10 + (uid % 15)
-        d["last_spin"] = today
-        d["bonus_requests"] = int(d.get("bonus_requests", 0) or 0) + bonus
-        _save_user_dict(mm, uid, d)
-        return web.json_response({"ok": True, "bonus": bonus}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+        _touch_online(mm, uid)
+
+        fn = getattr(mm, "spin_wheel", None)
+        if callable(fn):
+            try:
+                res = fn(uid)
+                if hasattr(res, "__await__"):
+                    res = await res
+                if isinstance(res, dict):
+                    return _ok(bonus=int(res.get("bonus", -1)))
+                return _ok(bonus=int(res))
+            except Exception as e:
+                return _err(str(e), 500)
+
+        try:
+            u = mm.get_user_data(uid) or {}
+            today = time.strftime("%Y-%m-%d")
+            if u.get("last_spin") == today:
+                return _ok(bonus=-1)
+            bonus = random.choice([1, 2, 3, 5, 10, 15])
+            u["last_spin"] = today
+            u["bonus_requests"] = int(u.get("bonus_requests", 0) or 0) + bonus
+            _update_user(uid, last_spin=today, bonus_requests=u["bonus_requests"])
+            return _ok(bonus=bonus)
+        except Exception as e:
+            logger.exception("spin")
+            return _err(str(e), 500)
 
     async def api_promo(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация", 401)
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, body = r
         uid = int(user["id"])
-        code = str(body.get("code", "")).strip().upper()
+        code = str(body.get("code", "") or "").strip().upper()
         if not code:
-            return _err("Пустой промокод")
-        if hasattr(mm, "activate_promo"):
+            return _err("Пустой код")
+        fn = getattr(mm, "apply_promo", None)
+        if callable(fn):
             try:
-                res = mm.activate_promo(uid, code)
+                res = fn(uid, code)
+                if hasattr(res, "__await__"):
+                    res = await res
                 if isinstance(res, dict):
-                    return web.json_response({"ok": True, **res}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+                    msg = res.get("message", "Активировано")
+                    extra = {k: v for k, v in res.items() if k != "message"}
+                    return _ok(message=msg, **extra)
+                if isinstance(res, tuple) and len(res) == 2:
+                    ok, msg = res
+                    if not ok:
+                        return _err(str(msg))
+                    return _ok(message=str(msg))
+                return _ok(message=str(res) if res else "Активировано")
             except Exception as e:
-                return _err(str(e), 400)
-        d = _safe_user_dict(mm, uid)
-        used = d.get("used_promos") or []
-        if code in used:
-            return _err("Промокод уже использован")
-        used.append(code)
-        d["used_promos"] = used
-        d["bonus_requests"] = int(d.get("bonus_requests", 0) or 0) + 25
-        _save_user_dict(mm, uid, d)
-        return web.json_response({"ok": True, "message": "Промокод активирован: +25 запросов!"}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+                return _err(str(e), 500)
+        return _err("Промокоды не настроены", 500)
 
     async def api_toggle_voice(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("unauthorized", 401)
+        user, _ = r
         uid = int(user["id"])
-        us = {}
         try:
-            us = mm.get_user_settings(uid) or {}
-        except Exception:
-            us = {}
-        us["voice_reply"] = not bool(us.get("voice_reply"))
-        if hasattr(mm, "set_user_settings"):
-            try:
-                mm.set_user_settings(uid, us)
-            except Exception:
-                pass
-        return web.json_response({"ok": True, "voice_reply": us["voice_reply"]})
+            s = mm.get_user_settings(uid) or {}
+            s["voice_reply"] = not bool(s.get("voice_reply"))
+            for name in ("set_user_settings", "save_user_settings", "update_user_settings"):
+                fn = getattr(mm, name, None)
+                if callable(fn):
+                    fn(uid, s)
+                    break
+            return _ok(voice_reply=s["voice_reply"])
+        except Exception as e:
+            return _err(str(e), 500)
 
     async def api_toggle_vipmode(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
+        r = await _auth(request)
+        if not r:
             return _err("unauthorized", 401)
+        user, _ = r
         uid = int(user["id"])
-        us = {}
         try:
-            us = mm.get_user_settings(uid) or {}
-        except Exception:
-            us = {}
-        us["vip_mode"] = not bool(us.get("vip_mode"))
-        if hasattr(mm, "set_user_settings"):
+            s = mm.get_user_settings(uid) or {}
+            s["vip_mode"] = not bool(s.get("vip_mode"))
+            for name in ("set_user_settings", "save_user_settings", "update_user_settings"):
+                fn = getattr(mm, name, None)
+                if callable(fn):
+                    fn(uid, s)
+                    break
+            return _ok(vip_mode=s["vip_mode"])
+        except Exception as e:
+            return _err(str(e), 500)
+
+    async def api_shop_buy(request):
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, body = r
+        uid = int(user["id"])
+        item = str(body.get("item", "") or "")
+
+        if item == "vip":
+            days = int(body.get("days", 0) or 0)
+            if days <= 0:
+                return _err("Неверный срок")
+            if uid == ADMIN_ID:
+                try:
+                    fn = getattr(mm, "grant_premium", None) or getattr(mm, "set_premium", None)
+                    if callable(fn):
+                        fn(uid, days=days)
+                    else:
+                        _update_user(uid, premium_until=time.time() + days * 86400)
+                    return _ok(message=f"VIP на {days} дн. выдан")
+                except Exception as e:
+                    return _err(str(e), 500)
             try:
-                mm.set_user_settings(uid, us)
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"Заявка на VIP {days} дн. от {uid} (@{(user.get('username') or '')})"
+                )
             except Exception:
                 pass
-        return web.json_response({"ok": True, "vip_mode": us["vip_mode"]})
+            return _ok(message=f"Заявка на VIP {days} дн. отправлена. Оплата: @idobrynia")
 
-    async def api_chat_mod(request):
-        body = await _read_body(request)
-        user = _get_auth_user(request, body, bot)
-        if not user or not user.get("id"):
-            return _err("Требуется авторизация Telegram", 401)
-        uid = int(user["id"])
-        if not (uid == ADMIN_ID or _is_moderator(mm, uid)):
-            return _err("Недостаточно прав", 403)
+        if item == "requests":
+            amount = int(body.get("amount", 0) or 0)
+            if amount <= 0:
+                return _err("Неверное количество")
+            if uid == ADMIN_ID:
+                try:
+                    u = mm.get_user_data(uid) or {}
+                    new_bonus = int(u.get("bonus_requests", 0) or 0) + amount
+                    _update_user(uid, bonus_requests=new_bonus)
+                    return _ok(message=f"+{amount} запросов")
+                except Exception as e:
+                    return _err(str(e), 500)
+            try:
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"Заявка на +{amount} запросов от {uid} (@{(user.get('username') or '')})"
+                )
+            except Exception:
+                pass
+            return _ok(message=f"Заявка на +{amount} запросов отправлена. Оплата: @idobrynia")
+
+        return _err("Неизвестный товар")
+
+    async def api_mod_action(request):
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, body = r
+        actor = int(user["id"])
+        if not _is_moderator(mm, actor):
+            return _err("Нет прав", 403)
+
         target = int(body.get("uid", 0) or 0)
-        action = str(body.get("action", ""))
+        action = str(body.get("action", "") or "")
         value = body.get("value", 0)
-        if action == "ban":
-            if hasattr(mm, "ban_user"):
-                mm.ban_user(target, "модерация чата")
-            else:
-                d = _safe_user_dict(mm, target)
-                d["banned"] = True
-                _save_user_dict(mm, target, d)
-            return web.json_response({"ok": True, "message": "Забанен"})
-        elif action == "unban":
-            if hasattr(mm, "unban_user"):
-                mm.unban_user(target)
-            else:
-                d = _safe_user_dict(mm, target)
-                d["banned"] = False
-                _save_user_dict(mm, target, d)
-            return web.json_response({"ok": True, "message": "Разбанен"})
-        elif action == "mute":
-            mins = int(value or 60)
-            if hasattr(mm, "mute_user"):
-                mm.mute_user(target, mins)
-            else:
-                d = _safe_user_dict(mm, target)
-                d["muted_until"] = time.time() + mins * 60
-                _save_user_dict(mm, target, d)
-            return web.json_response({"ok": True, "message": f"Мут на {mins} мин"})
-        elif action == "unmute":
-            if hasattr(mm, "unmute_user"):
-                mm.unmute_user(target)
-            else:
-                d = _safe_user_dict(mm, target)
-                d["muted_until"] = None
-                _save_user_dict(mm, target, d)
-            return web.json_response({"ok": True, "message": "Мут снят"})
-        return _err("Неизвестное действие")
+        if not target:
+            return _err("Не указан пользователь")
 
-    routes = [
-        ("GET", "/app", page_app),
-        ("GET", "/telegram-web-app.js", api_telegram_web_app_js),
-        ("POST", "/api/miniapp/heartbeat", api_heartbeat),
-        ("POST", "/api/miniapp/online_users", api_online_users),
-        ("POST", "/api/miniapp/profile", api_profile),
-        ("POST", "/api/miniapp/history", api_history),
-        ("POST", "/api/miniapp/topics", api_topics),
-        ("POST", "/api/miniapp/topic_switch", api_topic_switch),
-        ("POST", "/api/miniapp/topic_new", api_topic_new),
-        ("POST", "/api/miniapp/topic_del", api_topic_del),
-        ("POST", "/api/miniapp/global_chat", api_global_chat),
-        ("POST", "/api/miniapp/chat_stream", api_chat_stream),
-        ("POST", "/api/miniapp/generate_image", api_generate_image),
-        ("POST", "/api/miniapp/edit_photo", api_edit_photo),
-        ("POST", "/api/miniapp/my_images", api_my_images),
-        ("POST", "/api/miniapp/spin", api_spin),
-        ("POST", "/api/miniapp/promo", api_promo),
-        ("POST", "/api/miniapp/toggle_voice", api_toggle_voice),
-        ("POST", "/api/miniapp/toggle_vipmode", api_toggle_vipmode),
-        ("POST", "/api/miniapp/shop_buy", api_shop_buy),
-        ("POST", "/api/miniapp/mod_action", api_mod_action),
-        ("POST", "/api/miniapp/user_view", api_user_view),
-        ("POST", "/api/miniapp/user_topic_messages", api_user_topic_messages),
-        ("POST", "/api/miniapp/admin/overview", api_admin_overview),
-        ("POST", "/api/miniapp/chat_mod", api_chat_mod),
-    ]
-
-    for method, path, handler in routes:
         try:
-            app.router.add_route(method, path, handler)
+            if action == "mute":
+                mins = int(value or 60)
+                secs = mins * 60
+                fn = getattr(mm, "mute_user", None)
+                if callable(fn):
+                    fn(target, secs)
+                else:
+                    _update_user(target, muted_until=time.time() + secs)
+                return _ok(message=f"Замучен на {mins} мин.")
+
+            if action == "unmute":
+                _update_user(target, muted_until=0)
+                return _ok(message="Размучен")
+
+            if action == "warn":
+                u = mm.get_user_data(target) or {}
+                _update_user(target, warns=int(u.get("warns", 0) or 0) + 1)
+                return _ok(message="Варн выдан")
+
+            if action == "clear_warns":
+                _update_user(target, warns=0)
+                return _ok(message="Варны сняты")
+
+            if action == "ban":
+                _update_user(target, banned=True)
+                return _ok(message="Забанен")
+
+            if action == "unban":
+                _update_user(target, banned=False)
+                return _ok(message="Разбанен")
+
+            if action == "vip":
+                days = int(value or 0)
+                if days > 0:
+                    fn = getattr(mm, "grant_premium", None) or getattr(mm, "set_premium", None)
+                    if callable(fn):
+                        fn(target, days=days)
+                    else:
+                        _update_user(target, premium_until=time.time() + days * 86400)
+                    return _ok(message=f"VIP на {days} дн.")
+                else:
+                    fn = getattr(mm, "remove_premium", None)
+                    if callable(fn):
+                        fn(target)
+                    else:
+                        _update_user(target, premium_until=0)
+                    return _ok(message="VIP снят")
+
+            if action == "requests":
+                amt = int(value or 0)
+                u = mm.get_user_data(target) or {}
+                _update_user(target, bonus_requests=int(u.get("bonus_requests", 0) or 0) + amt)
+                return _ok(message=f"+{amt} запросов")
+
+            if action == "xp_add":
+                amt = int(value or 0)
+                u = mm.get_user_data(target) or {}
+                _update_user(target, xp=int(u.get("xp", 0) or 0) + amt)
+                return _ok(message=f"+{amt} XP")
+
+            if action == "reset_limit":
+                fn = getattr(mm, "reset_daily_limit", None)
+                if callable(fn):
+                    fn(target)
+                else:
+                    _update_user(target, daily_requests=0)
+                return _ok(message="Лимит сброшен")
+
+            return _err("Неизвестное действие")
+        except Exception as e:
+            logger.exception("mod_action")
+            return _err(str(e), 500)
+
+    async def api_user_view(request):
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, body = r
+        actor = int(user["id"])
+        target = int(body.get("uid", 0) or 0)
+        if not target:
+            return _err("Не указан пользователь")
+
+        try:
+            mm_user = mm.peek_user(target) or mm.get_user_data(target) or {}
         except Exception:
-            pass
+            mm_user = {}
+        user_obj = {
+            "first_name": mm_user.get("name", "") if isinstance(mm_user, dict) else "",
+            "username": mm_user.get("username", "") if isinstance(mm_user, dict) else "",
+        }
+        prof = _build_profile(mm, target, user_obj)
+
+        topics = []
+        try:
+            raw = mm.get_topics(target) or []
+        except Exception:
+            raw = []
+        for t in raw:
+            if isinstance(t, dict):
+                cnt = t.get("count")
+                if cnt is None:
+                    cnt = len(t.get("messages", [])) if isinstance(t.get("messages"), list) else 0
+                topics.append({
+                    "id": str(t.get("id", "")),
+                    "title": t.get("title") or "Тема",
+                    "count": int(cnt or 0),
+                    "active": bool(t.get("active")),
+                })
+
+        return _ok(profile=prof, topics=topics, can_edit=_can_edit(actor))
+
+    async def api_user_topic_messages(request):
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, body = r
+        actor = int(user["id"])
+        if not _can_edit(actor):
+            return _err("Нет прав", 403)
+        target = int(body.get("uid", 0) or 0)
+        tid = str(body.get("tid", "") or "")
+        msgs = _normalize_topic_messages(mm, target, tid or None)
+        return _ok(messages=msgs)
+
+    async def api_admin_overview(request):
+        r = await _auth(request)
+        if not r:
+            return _err("unauthorized", 401)
+        user, _ = r
+        if int(user["id"]) != ADMIN_ID:
+            return _err("Только создатель", 403)
+        online = _online_users_info(mm)
+        try:
+            econ = mm.get_economy() if hasattr(mm, "get_economy") else {}
+        except Exception:
+            econ = {}
+        return _ok(
+            admin_id=ADMIN_ID,
+            online_count=len(online),
+            online_users=online[:30],
+            economy=econ,
+            ts=int(time.time()),
+        )
+
+    app.router.add_get("/", page_app)
+    app.router.add_get("/telegram-web-app.js", page_tg_js)
+
+    app.router.add_post("/api/miniapp/heartbeat", api_heartbeat)
+    app.router.add_post("/api/miniapp/profile", api_profile)
+    app.router.add_post("/api/miniapp/history", api_history)
+    app.router.add_post("/api/miniapp/topics", api_topics)
+    app.router.add_post("/api/miniapp/topic_switch", api_topic_switch)
+    app.router.add_post("/api/miniapp/topic_new", api_topic_new)
+    app.router.add_post("/api/miniapp/topic_del", api_topic_del)
+    app.router.add_post("/api/miniapp/chat_stream", api_chat_stream)
+    app.router.add_post("/api/miniapp/global_chat", api_global_chat)
+    app.router.add_post("/api/miniapp/generate_image", api_generate_image)
+    app.router.add_post("/api/miniapp/edit_photo", api_edit_photo)
+    app.router.add_post("/api/miniapp/my_images", api_my_images)
+    app.router.add_post("/api/miniapp/spin", api_spin)
+    app.router.add_post("/api/miniapp/promo", api_promo)
+    app.router.add_post("/api/miniapp/toggle_voice", api_toggle_voice)
+    app.router.add_post("/api/miniapp/toggle_vipmode", api_toggle_vipmode)
+    app.router.add_post("/api/miniapp/shop_buy", api_shop_buy)
+    app.router.add_post("/api/miniapp/mod_action", api_mod_action)
+    app.router.add_post("/api/miniapp/user_view", api_user_view)
+    app.router.add_post("/api/miniapp/user_topic_messages", api_user_topic_messages)
+    app.router.add_post("/api/miniapp/admin/overview", api_admin_overview)
+
+    logger.info("Miniapp routes registered")

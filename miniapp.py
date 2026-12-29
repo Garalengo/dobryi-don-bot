@@ -2531,5 +2531,22 @@ def setup_routes(app, bot, mm):
 
     logger.info("Miniapp routes registered")
 
-# Алиас для совместимости с main.py (вызывает register_miniapp)
-register_miniapp = setup_routes
+# MINIAPP_COMPAT_START
+def register_miniapp(dp, bot, mm):
+    """Совместимость с main.py: вызывается с aiogram Dispatcher.
+    HTTP-роуты мини-аппа регистрируются отдельно через setup_routes(app, bot, mm).
+    """
+    logger.info("Miniapp: register_miniapp (aiogram) вызван — HTTP-роуты через setup_routes")
+    return
+
+
+def get_miniapp_url() -> str:
+    """URL мини-аппа для кнопок WebApp / MenuButton."""
+    url = os.getenv("MINIAPP_URL") or os.getenv("WEBAPP_URL") or ""
+    if url:
+        return url.rstrip("/") + "/"
+    base = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEBHOOK_URL") or ""
+    if base:
+        return base.rstrip("/") + "/"
+    return "https://mybot-hvx4.onrender.com/"
+# MINIAPP_COMPAT_END
